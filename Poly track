@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Poly Track — 原型</title>
+<style>
+  html,body { height:100%; margin:0; background:#0b1220; color:#e6eef8; font-family:system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK TC", "Helvetica Neue", Arial; }
+  .wrap { display:flex; flex-direction:column; height:100%; }
+  header { padding:10px 14px; background:linear-gradient(90deg,#091025,#0d1630); display:flex; align-items:center; gap:12px; }
+  header h1 { margin:0; font-size:18px; }
+  #ui { padding:10px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; background:linear-gradient(180deg,#07102000,#07102010); }
+  canvas { display:block; margin:auto; background:linear-gradient(180deg,#162233,#0d1626); border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,0.6); max-width:100%; height:calc(100vh - 140px); }
+  .stat { font-size:14px; }
+  button { padding:6px 10px; border-radius:6px; border:1px solid rgba(255,255,255,0.06); background:rgba(255,255,255,0.03); color:inherit; cursor:pointer; }
+  .hint { font-size:13px; opacity:0.9; }
+  .controls { font-size:13px; background:rgba(255,255,255,0.02); padding:8px; border-radius:6px; }
+  @media (max-width:720px){ canvas{height:calc(100vh - 220px);} header h1{font-size:16px} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Poly Track — 低多邊形賽道（原型）</h1>
+    <div style="opacity:.8;font-size:13px">存檔成 polytrack.html，手機或桌機皆可玩</div>
+  </header>
+
+  <div id="ui">
+    <div class="stat">圈數: <span id="laps">0</span></div>
+    <div class="stat">速度: <span id="spd">0</span></div>
+    <div class="stat">撞擊: <span id="hit">否</span></div>
+    <div class="controls">
+      控制：方向鍵 / WASD — 加速↑ / W，煞車↓ / S，左右←→ 或 A/D
+    </div>
+    <button id="resetBtn">重設位置</button>
+    <div style="margin-left:auto" class="hint">提示：試試把畫面放大或縮小檢視多邊形細節</div>
+  </div>
+
+  <canvas id="c"></canvas>
+</div>
+
+<script>
+/* ====== Poly Track 原型 ======
+   - 低多邊形賽道由「控制點」生成中心多邊形，再以縮放得到內/外邊界
+   - 使用 point-in-polygon 判定車子是否仍在賽道區域內
+*/
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  canvas.width = Math.min(window.innerWidth - 40, 1200);
+  canvas.height = Math.max(window.innerHeight - 180, 420);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* -------- Track generation -------- */
+const trackCfg = {
+  points: 9,            // 控制點數（多邊形頂點）
+  radius: Math.min(canvas.width, canvas.height) * 0.35,
+  jitter: 0.25,         // 頂點半徑變化程度（0..1）
+  innerScale: 0.6,      // 內側縮放比例
+};
+function polarToXY(cx, cy, r, a){ return [cx + r*Math.cos(a), cy + r*Math.sin(a)]; }
+
+function generatePolygon(cx, cy, n, radius, jitter) {
+  const pts = [];
+  for(let i=0;i<n;i++){
+    const ang = i / n * Math.PI*2 - Math.PI/2;
+    // jitter radius
+    const r = radius * (1 - jitter/2 + Math.random()*jitter);
+    pts.push(polarToXY(cx, cy, r, ang));
+  }
+  return pts;
+}
+
+const center = { x: canvas.width/2, y: canvas.height/2 };
+let centerPoly = generatePolygon(center.x, center.y, trackCfg.points, trackCfg.radius, trackCfg.jitter);
+// smooth small random jitter with one pass (optional) -> keep low-poly look
+function scalePolygon(poly, scale) {
+  const cx = poly.reduce((s,p)=>s+p[0],0)/poly.length;
+  const cy = poly.reduce((s,p)=>s+p[1],0)/poly.length;
+  return poly.map(p => [cx + (p[0]-cx)*scale, cy + (p[1]-cy)*scale]);
+}
+let outerPoly = scalePolygon(centerPoly, 1.12);
+let innerPoly = scalePolygon(centerPoly, trackCfg.innerScale);
+
+/* Build finish line (from center poly midpoint between vertex 0 and 1) */
+function segmentMid(a,b){ return [(a[0]+b[0])/2, (a[1]+b[1])/2]; }
+const finishA = centerPoly[0];
+const finishB = centerPoly[1];
+const finishLine = [finishA, finishB];
+
+/* ---------- Utility: point in polygon (ray-casting) ---------- */
+function pointInPoly(point, vs) {
+    const x = point[0], y = point[1];
+    let inside = false;
+    for (let i = 0, j = vs.length - 1; i < vs.length; j = i++) {
+        const xi = vs[i][0], yi = vs[i][1];
+        const xj = vs[j][0], yj = vs[j][1];
+        const intersect = ((yi > y) !== (yj > y))
+            && (x < (xj - xi) * (y - yi) / (yj - yi + 0.0000001) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+/* Check if point is on track: inside outer && not inside inner */
+function onTrack(point) {
+  return pointInPoly(point, outerPoly) && !pointInPoly(point, innerPoly);
+}
+
+/* ---------- Car definition ---------- */
+const car = {
+  x: center.x + 0,        // initial pos: center-ish
+  y: center.y - trackCfg.radius * 0.5,
+  angle: Math.PI/2 + 0.2, // facing down the track
+  speed: 0,
+  maxSpeed: 6,
+  accel: 0.18,
+  friction: 0.02,
+  turnSpeed: 0.04,
+  size: 12,
+  hit: false,
+};
+
+/* lap detection */
+let laps = 0;
+let crossed = false; // used to avoid double-counting finish line when staying on it
+
+/* input */
+const keys = {};
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+document.getElementById('resetBtn').addEventListener('click', () => {
+  car.x = center.x; car.y = center.y - trackCfg.radius*0.5; car.angle = Math.PI/2+0.2; car.speed = 0; car.hit=false; laps=0;
+  updateUI();
+});
+
+/* ---------- main loop ---------- */
+function update(delta) {
+  // controls: W/ArrowUp accelerate, S/ArrowDown brake/reverse, A/D or left/right turn
+  const forward = keys['arrowup'] || keys['w'];
+  const back = keys['arrowdown'] || keys['s'];
+  const left = keys['arrowleft'] || keys['a'];
+  const right = keys['arrowright'] || keys['d'];
+
+  if (forward) car.speed += car.accel;
+  if (back) car.speed -= car.accel * 0.8;
+
+  car.speed *= (1 - car.friction);
+  // clamp
+  if (car.speed > car.maxSpeed) car.speed = car.maxSpeed;
+  if (car.speed < -car.maxSpeed * 0.5) car.speed = -car.maxSpeed * 0.5;
+
+  // turning depends on speed (simple)
+  const turnFactor = Math.max(0.002, Math.abs(car.speed) / car.maxSpeed);
+  if (left) car.angle -= car.turnSpeed * turnFactor;
+  if (right) car.angle += car.turnSpeed * turnFactor;
+
+  // move
+  car.x += Math.cos(car.angle) * car.speed;
+  car.y += Math.sin(car.angle) * car.speed;
+
+  // collision check: if car center is off track => hit
+  const wasOnTrack = car.onTrackBefore;
+  car.onTrackBefore = onTrack([car.x, car.y]);
+
+  if (!car.onTrackBefore) {
+    // collided: slow down and mark hit
+    car.hit = true;
+    car.speed *= 0.92;
+  } else {
+    car.hit = false;
+  }
+
+  // finish line crossing detection: detect segment intersection between last position and current
+  const prev = [car.x - Math.cos(car.angle) * car.speed, car.y - Math.sin(car.angle) * car.speed];
+  const curr = [car.x, car.y];
+
+  if (segmentsIntersect(prev, curr, finishLine[0], finishLine[1])) {
+    // only count if crossing in one direction (optional: check sign)
+    if (!crossed) {
+      laps += 1;
+      crossed = true;
+    }
+  } else {
+    crossed = false;
+  }
+
+  updateUI();
+}
+
+function updateUI() {
+  document.getElementById('laps').innerText = laps;
+  document.getElementById('spd').innerText = Math.round(Math.abs(car.speed)*10)/10;
+  document.getElementById('hit').innerText = car.hit ? '是' : '否';
+}
+
+/* ---------- drawing ---------- */
+function draw() {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // background grid (subtle)
+  drawGrid();
+
+  // draw outer & inner polygons (low-poly look)
+  ctx.lineJoin = 'round';
+  // outer
+  ctx.beginPath();
+  outerPoly.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.closePath();
+  // outer fill
+  ctx.fillStyle = 'rgba(18,24,36,0.85)';
+  ctx.fill();
+
+  // draw track area as difference between outer and inner by simply drawing outer then inner hole
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.beginPath();
+  innerPoly.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // stroke track edges
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.beginPath();
+  outerPoly.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.closePath();
+  ctx.stroke();
+  ctx.beginPath();
+  innerPoly.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.closePath();
+  ctx.stroke();
+
+  // draw center polygon (wireframe)
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  ctx.beginPath();
+  centerPoly.forEach((p,i)=> i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+  ctx.closePath();
+  ctx.stroke();
+
+  // draw finish line
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = 'rgba(255,220,120,0.9)';
+  ctx.beginPath();
+  ctx.moveTo(finishLine[0][0], finishLine[0][1]);
+  ctx.lineTo(finishLine[1][0], finishLine[1][1]);
+  ctx.stroke();
+
+  // draw car (triangle)
+  drawCar();
+
+  // optionally: draw debug points
+  // drawPoint([car.x,car.y], 'red', 3);
+}
+
+function drawGrid(){
+  const step = 32;
+  ctx.save();
+  ctx.translate(0,0);
+  ctx.globalAlpha = 0.06;
+  ctx.strokeStyle = '#0b1724';
+  ctx.lineWidth = 1;
+  for(let x = 0; x < canvas.width; x += step){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); ctx.stroke();
+  }
+  for(let y = 0; y < canvas.height; y += step){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawPoint(p, color='red', r=4){
+  ctx.beginPath();
+  ctx.fillStyle = color;
+  ctx.arc(p[0],p[1], r, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawCar(){
+  ctx.save();
+  ctx.translate(car.x, car.y);
+  ctx.rotate(car.angle);
+  // shadow
+  ctx.beginPath();
+  ctx.moveTo(-car.size*0.6, car.size*0.6);
+  ctx.lineTo(0, car.size*1.6);
+  ctx.lineTo(car.size*0.6, car.size*0.6);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.fill();
+
+  // body
+  ctx.beginPath();
+  ctx.moveTo(car.size,0);
+  ctx.lineTo(-car.size*0.6, -car.size*0.8);
+  ctx.lineTo(-car.size*0.6, car.size*0.8);
+  ctx.closePath();
+  ctx.fillStyle = car.hit ? 'rgba(255,90,90,0.95)' : 'rgba(120,200,255,0.95)';
+  ctx.fill();
+  // outline
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)';
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- helpers: segment intersection ---------- */
+function ccw(A,B,C){
+  return (C[1]-A[1])*(B[0]-A[0]) > (B[1]-A[1])*(C[0]-A[0]);
+}
+function segmentsIntersect(A,B,C,D){
+  return (ccw(A,C,D) !== ccw(B,C,D)) && (ccw(A,B,C) !== ccw(A,B,D));
+}
+
+/* ---------- main animation ---------- */
+let last = performance.now();
+function loop(now) {
+  const delta = (now - last) / 1000;
+  last = now;
+  update(delta);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* init UI */
+updateUI();
+
+</script>
+</body>
+</html>
